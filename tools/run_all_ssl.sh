@@ -2,7 +2,7 @@
 # set -o xtrace
 
 GPUS=8
-IMAGE="/lustre/fs6/portfolios/llmservice/users/mranzinger/sqsh_images/dler+evfm+radio+examples.sqsh"
+IMAGE="<container-image>"
 
 submit() {
     submit_job --gpu $GPUS --partition batch_block1,batch_block3,batch_block4 --workdir `pwd` \
@@ -11,7 +11,7 @@ submit() {
 }
 # export PYTHONPATH=.:examples
 
-RADIOv2="/lustre/fs6/portfolios/llmservice/users/mranzinger/output/evfm/ohem/2-8-24_vit-h-16_baseline/checkpoints/checkpoint-46.pth.tar"
+RADIOv2="checkpoint-46.pth.tar"
 
 submit examples/ssl_metrics.py --log-wandb --model-version radio_v1 --wandb-group RADIOv1 --resolution 224
 submit examples/ssl_metrics.py --log-wandb --model-version radio_v1 --wandb-group RADIOv1 --resolution 336

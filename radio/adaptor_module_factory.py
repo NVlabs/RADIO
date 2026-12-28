@@ -16,18 +16,21 @@ from timm.models.vision_transformer import Block
 
 from .enable_spectral_reparam import disable_spectral_reparam, enable_spectral_reparam
 from .adaptor_mlp import MLP, MLP2
-from .adaptor_attn import AttnFDHead
+from .adaptor_attn import AttnFDHead, AttnFDHeadRoPE
+from .adaptor_xattn_all import XAttnAllAdaptor
 
 
 MLP_SUMMARY_FACTORY = {
     'v1': MLP,
     'v2': MLP2,
+    'xattn_all': XAttnAllAdaptor,
 }
 
 MLP_FD_FACTORY = {
     'v1': MLP,
     'v2': MLP2,
     'attn': AttnFDHead,
+    'attn_rope': AttnFDHeadRoPE,
 }
 
 
@@ -61,9 +64,13 @@ def get_mlp_info_from_state(version: str, state: Dict[str, torch.Tensor], prefix
             k = f'blocks.{num_inner}.0.weight'
             if k not in state:
                 break
-    elif version == 'attn':
+    elif version in ('attn', 'attn_rope'):
         hidden_dim, input_dim = state[f'mlp.fc1.{weight_suffix}'].shape
         output_dim = state[f'mlp.final.2.{weight_suffix}'].shape[0]
+        num_inner = 0
+    elif version == 'xattn_all':
+        hidden_dim, input_dim = state['summary_proj.0.weight'].shape
+        output_dim = state['summary_proj.2.bias'].shape[0]
         num_inner = 0
     else:
         raise ValueError(f'Unsupported MLP version: {version}')
@@ -83,6 +90,11 @@ def create_mlp_from_state(version: str, state: Dict[str, torch.Tensor], prefix: 
     state = strip_prefix(state, prefix)
 
     input_dim, hidden_dim, output_dim, num_inner = get_mlp_info_from_state(version, state, spectral_weights=spectral_weights)
+
+    # v5 checkpoints store the 'attn' feature head as NaViT RoPE blocks (`norm_attn_pre`);
+    # older checkpoints use timm Blocks (`norm1`).
+    if version == 'attn' and any('norm_attn_pre' in k for k in state):
+        version = 'attn_rope'
 
     ret: nn.Module = create_mlp_from_config(version, input_dim, hidden_dim, output_dim, num_inner, is_summary=is_summary, **kwargs)
     if spectral_weights:

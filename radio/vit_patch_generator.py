@@ -17,6 +17,7 @@ from einops import rearrange
 from .cls_token import ClsToken
 
 input_dim_t = Union[int, Tuple[int, int]]
+POS_EMBED_MODES = ('resize', 'crop')
 
 try:
     # raise ImportError()
@@ -91,6 +92,17 @@ class ViTPatchGenerator(nn.Module):
 
         self.num_video_frames = None
 
+        # 'resize' (default): the original CPE behaviour. 'crop': exact windows of the position
+        # canvas, placed by usage-balanced sampling in training and at the top-left at eval
+        # (what C-RADIOv5 was trained with). See `_get_pos_embeddings`.
+        self.pos_embed_mode = 'resize'
+        # Temperature of the window placement in 'crop' training (std-normalized; lower = harder
+        # least-used chase). Same default as evfm.
+        self.pos_coverage_temperature = 0.14
+        # Per-cell read counts for 'crop' training. fp32: bf16 cannot count past 256 exactly. Module
+        # casts leave it fp32 (`_apply`).
+        self.register_buffer('pos_usage', torch.zeros(self.num_rows, self.num_cols, dtype=torch.float32, device=device), persistent=True)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         patches = self.embed_patches(x)
         patches, pos_enc = self.apply_pos_enc(patches, input_size=x.shape[2:])
@@ -124,6 +136,31 @@ class ViTPatchGenerator(nn.Module):
         return [
             'pos_embed',
         ]
+
+    def _apply(self, fn, *args, **kwargs):
+        # `pos_usage` holds token counts (about 3e5 per cell in C-RADIOv5). A module cast such as
+        # `.half()` or `.to(torch.bfloat16)` would overflow them in fp16 and stop `+= 1` from counting
+        # in bf16, so they stay float32 and only follow the device.
+        usage = self.pos_usage
+        super()._apply(fn, *args, **kwargs)
+        if self.pos_usage.dtype != torch.float32:
+            self.pos_usage = usage.to(device=self.pos_usage.device, dtype=torch.float32)
+        return self
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        usage_key = f'{prefix}pos_usage'
+        usage = state_dict.get(usage_key)
+        if usage is None or usage.shape != self.pos_usage.shape:
+            # A checkpoint from before `pos_usage` existed (or with another canvas size) keeps the
+            # current values.
+            state_dict[usage_key] = self.pos_usage.detach().clone()
+        elif usage.dtype != torch.float32:
+            # Half-precision counts load as float32, also with `load_state_dict(assign=True)`.
+            state_dict[usage_key] = usage.float()
+        # evfm checkpoints carry a visualization-only input conditioner under this prefix.
+        for k in [k for k in state_dict if k.startswith(f'{prefix}_vis_cond.')]:
+            del state_dict[k]
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
     def _load_embed(self, src_embed: torch.Tensor, targ_embed: nn.Parameter):
         if src_embed.shape != targ_embed.shape:
@@ -200,6 +237,19 @@ class ViTPatchGenerator(nn.Module):
         if (self.num_rows, self.num_cols) == input_dims:
             return self.pos_embed
 
+        if self.pos_embed_mode == 'crop':
+            pos_embed = self._get_pos_embeddings_crop(batch_size, input_dims)
+        elif self.pos_embed_mode == 'resize':
+            pos_embed = self._get_pos_embeddings_resize(batch_size, input_dims)
+        else:
+            raise ValueError(f'Unsupported pos_embed_mode {self.pos_embed_mode!r}; expected one of {POS_EMBED_MODES}')
+
+        if flatten:
+            pos_embed = pos_embed.flatten(2).permute(0, 2, 1)
+
+        return pos_embed
+
+    def _get_pos_embeddings_resize(self, batch_size: int, input_dims: Tuple[int, int]):
         pos_embed = self.pos_embed.reshape(1, self.num_rows, self.num_cols, -1).permute(0, 3, 1, 2)
 
         def window_select(pos_embed):
@@ -250,13 +300,6 @@ class ViTPatchGenerator(nn.Module):
                 if self.num_video_frames is not None:
                     pos_embed = torch.repeat_interleave(pos_embed, self.num_video_frames, dim=0)
             else:
-                # i_rows, i_cols = input_dims
-                # p_rows, p_cols = pos_embed.shape[2:]
-                # if i_rows <= p_rows and i_cols <= p_cols:
-                #     left = (p_cols - i_cols) // 2
-                #     top = (p_rows - i_rows) // 2
-                #     pos_embed = pos_embed[..., top:top+i_rows, left:left+i_cols]
-                # else:
                 max_dim = max(input_dims)
                 pos_embed = F.interpolate(pos_embed.float(), size=(max_dim, max_dim), align_corners=False, mode='bilinear').to(pos_embed.dtype)
 
@@ -267,10 +310,69 @@ class ViTPatchGenerator(nn.Module):
         if pos_embed.shape[-2:] != input_dims:
             pos_embed = F.interpolate(pos_embed.float(), size=input_dims, align_corners=False, mode='bilinear').to(pos_embed.dtype)
 
-        if flatten:
-            pos_embed = pos_embed.flatten(2).permute(0, 2, 1)
-
         return pos_embed
+
+    def _get_pos_embeddings_crop(self, batch_size: int, input_dims: Tuple[int, int]):
+        pos_embed = self.pos_embed.reshape(1, self.num_rows, self.num_cols, -1).permute(0, 3, 1, 2)
+        Ih, Iw = input_dims
+
+        if Ih > self.num_rows or Iw > self.num_cols:
+            # Larger than the canvas: crop the canvas to the image aspect ratio, then interpolate.
+            max_dim = max(Ih, Iw)
+            crop_rows = max(1, round(self.num_rows * Ih / max_dim))
+            crop_cols = max(1, round(self.num_cols * Iw / max_dim))
+            pos_embed = pos_embed[..., :crop_rows, :crop_cols]
+            return F.interpolate(pos_embed.float(), size=input_dims, mode='bilinear', align_corners=True).to(pos_embed.dtype)
+
+        if not self.training:
+            return pos_embed[..., :Ih, :Iw]
+
+        # Training: an exact window per image (per video), placed to favour the least-used cells.
+        num_windows = batch_size
+        if self.num_video_frames is not None:
+            if batch_size % self.num_video_frames != 0:
+                raise ValueError(f'Batch size {batch_size} must be divisible by num_video_frames {self.num_video_frames} for CPE mode.')
+            num_windows = batch_size // self.num_video_frames
+        views = []
+        for _ in range(num_windows):
+            r0, c0 = self._select_coverage_window(Ih, Iw)
+            views.append(pos_embed[0, :, r0:r0 + Ih, c0:c0 + Iw])
+        pos_embed = torch.stack(views, dim=0)
+        if self.num_video_frames is not None:
+            pos_embed = torch.repeat_interleave(pos_embed, self.num_video_frames, dim=0)
+        return pos_embed
+
+    @torch.no_grad()
+    def _select_coverage_window(self, Ih: int, Iw: int) -> Tuple[int, int]:
+        """Sample a (row, col) offset for an Ih x Iw window with probability decreasing in the usage
+        mass it overlaps (window cost from an integral image, Boltzmann weights with a std-normalized
+        temperature), then add the window's footprint to `pos_usage`."""
+        usage = self.pos_usage
+        H, W = usage.shape
+        ii = torch.zeros(H + 1, W + 1, device=usage.device, dtype=usage.dtype)
+        ii[1:, 1:] = usage.cumsum(0).cumsum(1)
+        cost = ii[Ih:, Iw:] - ii[:H - Ih + 1, Iw:] - ii[Ih:, :W - Iw + 1] + ii[:H - Ih + 1, :W - Iw + 1]
+        std = cost.std()
+        weights = torch.exp(-(cost - cost.min()) / (self.pos_coverage_temperature * std + 1e-9))
+        total = weights.sum()
+        if not torch.isfinite(total) or total <= 0:
+            weights = torch.ones_like(weights)
+        idx = int(torch.multinomial(weights.flatten(), 1).item())
+        r0, c0 = divmod(idx, cost.shape[1])
+        usage[r0:r0 + Ih, c0:c0 + Iw] += 1
+        return r0, c0
+
+
+def set_pos_embed_mode(model: nn.Module, mode: str) -> int:
+    """Set `pos_embed_mode` on every ViTPatchGenerator in `model`; returns how many were set."""
+    if mode not in POS_EMBED_MODES:
+        raise ValueError(f'Unsupported pos_embed_mode {mode!r}; expected one of {POS_EMBED_MODES}')
+    count = 0
+    for m in model.modules():
+        if isinstance(m, ViTPatchGenerator):
+            m.pos_embed_mode = mode
+            count += 1
+    return count
 
 
 class Im2Patches(nn.Module):

@@ -70,7 +70,7 @@ param_scheduler = [
     ),
 ]
 
-data_root = "/lustre/fs2/portfolios/nvr/projects/nvr_lpr_nvgptvision/datasets/ade20k/ADEChallengeData2016"
+data_root = "data/ade/ADEChallengeData2016"
 
 # By default, models are trained on 8 GPUs with 2 images per GPU
 train_dataloader = dict(

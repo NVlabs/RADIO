@@ -4,7 +4,7 @@ set -o xtrace
 ROOT="vis_denoise"
 N="128"
 
-DATASET="/lustre/fsw/portfolios/llmservice/users/mranzinger/data/radio/paper_images"
+DATASET="paper_images"
 RADIOV2="radio_v2.1"
 
 export PYTHONPATH=.:examples
@@ -15,7 +15,7 @@ export PYTHONPATH=.:examples
 # DINOv2-g-reg: dinov2_vitg14_reg
 
 exp=${1:-"hybrid"}
-fspath="/lustre/fsw/portfolios/llmservice/users/mranzinger/output/evfm/$exp"
+fspath="output/$exp"
 resolutions=(256 512 768 1024 2048)
 adaptors=("" "siglip2-g" "clip" "siglip" "sam" "rtx-translate")
 

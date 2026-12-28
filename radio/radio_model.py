@@ -13,6 +13,7 @@ from torch import nn
 from timm.models import create_model, VisionTransformer
 
 from .enable_cpe_support import enable_cpe
+from .enable_navit_support import enable_navit, supports_packed_list
 from .input_conditioner import InputConditioner
 from .adaptor_base import AdaptorBase, RadioOutput, AdaptorInput
 from . import eradio_model
@@ -20,6 +21,8 @@ from .enable_spectral_reparam import configure_spectral_reparam_from_args
 from .feature_normalizer import FeatureNormalizer, IntermediateFeatureNormalizer
 from . import dual_hybrid_vit
 from .radio1d import RADIO1D
+from . import vision_transformer_navit  # noqa: F401 -- registers the navit_* models with timm
+
 
 class Resolution(NamedTuple):
     height: int
@@ -178,15 +181,35 @@ class RADIOModel(nn.Module):
         '''
         return self.model.cpe_video_mode(t)
 
-    def forward(self, x: torch.Tensor, feature_fmt: str = 'NLC', num_tokens: Optional[int] = None) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    def forward(self, x: Union[torch.Tensor, List[torch.Tensor]], feature_fmt: str = 'NLC', num_tokens: Optional[int] = None) -> Union[RadioOutput, Dict[str, RadioOutput]]:
         '''
         Forward process for model.
         Args:
-            x: Input tensor. Unless `make_preprocessor_external` has been called, then the dynamic range of `x` is expected to be `[0, 1]`,
+            x: Input tensor (B, C, H, W), or a list of (C, H_i, W_i) tensors that may differ in size (see "List input"). Unless `make_preprocessor_external` has been called, then the dynamic range of `x` is expected to be `[0, 1]`,
                              otherwise `x` is expected to be mean centered with unit standard deviation.
             feature_format: ['NLC', 'NCHW'] - The output format for the features.
-            num_tokens: Number of tokens to use for the model.
+            num_tokens: Number of tokens to use for the model. Not supported with list input.
+        Returns:
+            `RadioOutput(summary, features)`. With adaptors, a dict holding that output under 'backbone' and one
+            output per adaptor.
+
+        List input:
+            Each image is a (C, H_i, W_i) tensor whose sides are multiples of `min_resolution_step`. `summary` is
+            the per-image summaries concatenated to (B, C); `features` is a list with one tensor per image, in
+            `feature_fmt` without the batch dimension. Each adaptor entry has the same layout, and an adaptor's
+            `summary` may be None.
+            On CUDA with flash-attn installed, the images run as one packed sequence (varlen attention, so images
+            do not attend to each other); otherwise, or when the model cannot pack (no packed path for this
+            architecture, a neck, a ViTDet window, or a block replaced after loading), they run one by one.
+            The packed path is meant for inference: it has no attention dropout, applies drop_path per token
+            rather than per image, and does not use gradient checkpointing.
+            List input is not supported under `nn.DataParallel`, which would split each image along C.
         '''
+        if isinstance(x, (list, tuple)):
+            if num_tokens is not None:
+                raise ValueError('`num_tokens` is not supported with list input')
+            return self._forward_list(list(x), feature_fmt)
+
         res_step = self.min_resolution_step
         if res_step is not None and (x.shape[-2] % res_step != 0 or x.shape[-1] % res_step != 0):
             raise ValueError(f'The input resolution must be a multiple of `self.min_resolution_step={res_step}`. '
@@ -207,6 +230,42 @@ class RADIOModel(nn.Module):
         else:
             ret = self._extract_final(x, y, feature_fmt=feature_fmt)
         return ret
+
+    def _forward_list(self, images: List[torch.Tensor], feature_fmt: str):
+        if not images:
+            raise ValueError('List input must contain at least one image')
+        res_step = self.min_resolution_step
+        for i, img in enumerate(images):
+            if not torch.is_tensor(img) or img.ndim != 3:
+                raise ValueError(f'List input must contain (C, H, W) tensors; item {i} has shape {tuple(getattr(img, "shape", ()))}')
+            if res_step is not None and (img.shape[-2] % res_step != 0 or img.shape[-1] % res_step != 0):
+                raise ValueError(f'Item {i}: the input resolution must be a multiple of `self.min_resolution_step={res_step}`. '
+                                 f'Input: {tuple(img.shape[-2:])}, Nearest: {self.get_nearest_supported_resolution(*img.shape[-2:])}')
+
+        device = images[0].device
+        # ViTDet (`window_size`) hooks the blocks and expects batched (B, N, C) tokens, so it runs per image.
+        can_pack = self._neck_name is None and self.window_size is None
+        # A backbone that packs a list itself (NaViT) says so through its `supports_packed_list(device)`. Asking it,
+        # rather than checking its class, keeps a NaViT from another copy of this code (an HF code bundle loaded in
+        # the same process re-registers `navit_*` with timm) on the packed path.
+        packs_itself = getattr(self.model, 'supports_packed_list', None)
+        if can_pack and callable(packs_itself) and packs_itself(device):
+            conditioned = [self.input_conditioner(img) for img in images]
+            summary, features = self.model.forward_features(conditioned)
+            outputs = [
+                self._extract_final(c.unsqueeze(0), (summary[i:i + 1], features[i].unsqueeze(0)), feature_fmt=feature_fmt)
+                for i, c in enumerate(conditioned)
+            ]
+        elif can_pack and supports_packed_list(self.model, device):
+            conditioned = [self.input_conditioner(img) for img in images]
+            tokens = self.model.forward_features(conditioned)
+            outputs = [
+                self._extract_final(c.unsqueeze(0), t.unsqueeze(0), feature_fmt=feature_fmt)
+                for c, t in zip(conditioned, tokens)
+            ]
+        else:
+            outputs = [self.forward(img.unsqueeze(0), feature_fmt=feature_fmt) for img in images]
+        return _merge_per_image(outputs)
 
     def _extract_final(self, x: torch.Tensor, y: torch.Tensor, feature_fmt: str = 'NLC'):
         if isinstance(self.model, VisionTransformer):
@@ -268,7 +327,14 @@ class RADIOModel(nn.Module):
                         summary = all_summary[:, adaptor.head_idx]
                 else:
                     summary = all_summary
-                ada_input = AdaptorInput(images=x, summary=summary.float(), features=all_feat, feature_fmt=feature_fmt, patch_size=self.patch_size)
+                ada_input = AdaptorInput(
+                    images=x,
+                    summary=summary.float(),
+                    features=all_feat,
+                    feature_fmt=feature_fmt,
+                    patch_size=self.patch_size,
+                    patch_shape=tuple(d // self.patch_size for d in x.shape[-2:]),
+                )
                 v = adaptor(ada_input).to(torch.float32)
                 ret[name] = v
 
@@ -341,6 +407,15 @@ class RADIOModel(nn.Module):
             return final, radio_outputs
 
 
+def _merge_per_image(outputs):
+    """Combine per-image outputs: summaries concatenated, features kept as a list."""
+    first = outputs[0]
+    if isinstance(first, dict):
+        return {k: _merge_per_image([o[k] for o in outputs]) for k in first}
+    summary = None if first.summary is None else torch.cat([o.summary for o in outputs], dim=0)
+    return RadioOutput(summary, [o.features[0] for o in outputs])
+
+
 def create_model_from_args(args) -> nn.Module:
     in_chans = 3
     if args.in_chans is not None:
@@ -351,9 +426,15 @@ def create_model_from_args(args) -> nn.Module:
     # Skip weight initialization unless it's explicitly requested.
     weight_init = args.model_kwargs.pop("weight_init", "skip")
 
+    pretrained, checkpoint_path = args.pretrained, args.initial_checkpoint
+    if args.model.startswith('navit_'):
+        # A NaViT's weights come from the checkpoint being loaded. timm has no pretrained NaViT weights (the factory
+        # rejects `pretrained=True`, which a run's args can carry), and the run's initial checkpoint is a training file.
+        pretrained, checkpoint_path = False, None
+
     model = create_model(
         args.model,
-        pretrained=args.pretrained,
+        pretrained=pretrained,
         in_chans=in_chans,
         num_classes=args.num_classes,
         drop_rate=args.drop,
@@ -363,7 +444,7 @@ def create_model_from_args(args) -> nn.Module:
         bn_momentum=args.bn_momentum,
         bn_eps=args.bn_eps,
         scriptable=args.torchscript,
-        checkpoint_path=args.initial_checkpoint,
+        checkpoint_path=checkpoint_path,
         weight_init=weight_init,
         **args.model_kwargs,
     )
@@ -383,4 +464,28 @@ def create_model_from_args(args) -> nn.Module:
             num_registers=getattr(args, 'cpe_num_registers', None),
         )
 
+    if isinstance(model, VisionTransformer) and not isinstance(model, RADIO1D) \
+            and getattr(model, 'patch_generator', None) is not None:
+        enable_navit(model)
+
     return model
+
+
+def has_cls_token_per_teacher(args) -> bool:
+    """Whether the checkpoint's backbone has one CLS token per teacher: `args.cls_token_per_teacher`, default True."""
+    return getattr(args, 'cls_token_per_teacher', True)
+
+
+def summary_idxs_from_args(args) -> torch.Tensor:
+    """The CLS-token slots that `RADIOModel` concatenates into the backbone summary.
+
+    With one CLS token per teacher (`has_cls_token_per_teacher`): the first slot of each distinct `use_summary` teacher
+    name. With one shared CLS token: slot 0.
+    """
+    if has_cls_token_per_teacher(args):
+        first_slot = dict()
+        for i, t in enumerate(args.teachers):
+            if t.get('use_summary', True) and t['name'] not in first_slot:
+                first_slot[t['name']] = i
+        return torch.tensor(sorted(first_slot.values()), dtype=torch.int64)
+    return torch.tensor([0], dtype=torch.int64)
