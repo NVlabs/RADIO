@@ -23,7 +23,7 @@ from radio.adaptor_base import RadioOutput
 def deterministic_grid_init(shape):
     """Return a diverse but deterministic grid of values."""
     indices = torch.stack(
-        torch.meshgrid([torch.arange(s, dtype=torch.float32) for s in shape]), dim=-1
+        torch.meshgrid([torch.arange(s, dtype=torch.float32) for s in shape], indexing='ij'), dim=-1
     )
     return torch.sin(indices[..., 0]) + torch.cos(indices[..., 1])
 
@@ -44,8 +44,8 @@ def main():
     python3 -m test_hf --hf-repo gheinrich/RADIO --torchhub-version ./radio_v2.1_bf16.pth.tar --torchhub-repo NVlabs/RADIO:dev/hf
     python3 -m test_hf --hf-repo gheinrich/RADIO --torchhub-version ./radio-v2.5-l_half.pth.tar --torchhub-repo NVlabs/RADIO:dev/hf
     python3 -m test_hf --hf-repo gheinrich/RADIO --torchhub-version ./radio-v2.5-l_half.pth.tar  --adaptor-names siglip,sam
-    python3 -m test_hf --hf-repo gheinrich/RADIO-NORM --torchhub-version /lustre/fs6/portfolios/llmservice/users/mranzinger/output/evfm/hero/n32_8-19-24_vit-h-16_hero-v4_s3/checkpoints/last_norm_release_half.pth.tar  --torchhub-repo NVlabs/RADIO:mranzinger/ship_paper
-    python3 -m test_hf --hf-repo nvidia/C-RADIOv2-B --torchhub-version /lustre/fsw/portfolios/llmservice/users/mranzinger/output/radio_releases/commercial/v2/c-radio_v2-b_half.pth.tar --hf-revision refs/pr/4 --torchhub-repo NVlabs/RADIO:gheinrich/fix-hf-pull
+    python3 -m test_hf --hf-repo gheinrich/RADIO-NORM --torchhub-version ./last_norm_release_half.pth.tar  --torchhub-repo NVlabs/RADIO:mranzinger/ship_paper
+    python3 -m test_hf --hf-repo nvidia/C-RADIOv2-B --torchhub-version ./c-radio_v2-b_half.pth.tar --hf-revision refs/pr/4 --torchhub-repo NVlabs/RADIO:gheinrich/fix-hf-pull
     """
     parser = argparse.ArgumentParser()
     parser.add_argument("--hf-repo", help="Path to the HuggingFace repo", required=True)

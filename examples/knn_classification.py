@@ -25,7 +25,7 @@ from datasets import load_dataset_builder, load_dataset
 from datasets.iterable_dataset import DistributedConfig
 from datasets.distributed import split_dataset_by_node
 
-from common import collate, round_up, get_standard_transform, run_rank_0_first, rank_print as _rank_print, load_model
+from common import collate, round_up, get_standard_transform, run_rank_0_first, rank_print as _rank_print, load_model, parse_model_kwargs
 
 rank_print = partial(_rank_print, file=sys.stderr)
 
@@ -94,6 +94,9 @@ def main(rank: int = 0, world_size: int = 1):
     parser.add_argument('--csv-out', type=str, default=None,
                         help='Append the kNN accuracy to the specified csv')
     parser.add_argument('--neck', default=None, type=str, help='Generate features from specified neck')
+    parser.add_argument('--model-kwargs', nargs='*', default=[], metavar='KEY=VALUE',
+                        help='Extra keyword arguments for the model constructor. A value is a Python literal when it'
+                             ' parses as one, and a string otherwise.')
 
     args, _ = parser.parse_known_args()
 
@@ -101,7 +104,7 @@ def main(rank: int = 0, world_size: int = 1):
     model, preprocessor, info = load_model(args.model_version, vitdet_window_size=args.vitdet_window_size,
                                            adaptor_names=args.adaptor_name, force_reload=args.force_reload,
                                            torchhub_repo=args.torchhub_repo, use_huggingface=args.use_huggingface,
-                                           neck_name=args.neck)
+                                           neck_name=args.neck, **parse_model_kwargs(args.model_kwargs))
     model.to(device=device).eval()
     rank_print('Done')
 

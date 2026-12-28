@@ -20,14 +20,14 @@ from torch import nn
 from transformers import PretrainedConfig, PreTrainedModel
 
 
-from .common import RESOURCE_MAP, DEFAULT_VERSION
+from .common import RESOURCE_MAP, DEFAULT_VERSION, resolve_pos_embed_mode
 
 # Import all required modules.
 from .adaptor_base import AdaptorBase, RadioOutput, AdaptorInput
 from .adaptor_generic import GenericAdaptor, AdaptorBase
 from .adaptor_module_factory import create_mlp_from_config
 from .adaptor_mlp import MLP, MLP2
-from .adaptor_attn import AttnFDHead
+from .adaptor_attn import AttnFDHead, AttnFDHeadRoPE
 from .adaptor_registry import adaptor_registry
 from .cls_token import ClsToken
 from .dinov2_arch import dinov2_vitg14_reg
@@ -37,13 +37,19 @@ from .enable_spectral_reparam import configure_spectral_reparam_from_args
 from .eradio_model import eradio
 from .feature_normalizer import FeatureNormalizer, IntermediateFeatureNormalizer
 from .forward_intermediates import forward_intermediates
-from .radio_model import create_model_from_args
+from .radio_model import create_model_from_args, summary_idxs_from_args
 from .radio_model import RADIOModel as RADIOModelBase, Resolution
 from .input_conditioner import get_default_conditioner, InputConditioner
 from .open_clip_adaptor import OpenCLIP_RADIO
 from .siglip2_adaptor import SigLIP2Adaptor
-from .vit_patch_generator import ViTPatchGenerator
+from .vision_transformer_navit import RoPE2D
+from .vit_patch_generator import ViTPatchGenerator, set_pos_embed_mode
 from .vitdet import apply_vitdet_arch, VitDetArgs
+from .adaptor_xattn_all import XAttnAllAdaptor
+from .dual_hybrid_vit import HybridModel
+from .enable_navit_support import enable_navit
+from .radio1d import RADIO1D
+from .utils import rank_gate
 
 # Register extra models
 from .extra_timm_models import *
@@ -65,6 +71,7 @@ class RADIOConfig(PretrainedConfig):
         vitdet_window_size: Optional[int] = None,
         feature_normalizer_config: Optional[dict] = None,
         inter_feature_normalizer_config: Optional[dict] = None,
+        pos_embed_mode: Optional[str] = None,
         **kwargs,
     ):
         self.args = args
@@ -75,17 +82,20 @@ class RADIOConfig(PretrainedConfig):
                 # for "bfloat16" we will store "bfloat16".
                 self.args[field] = str(args[field]).split(".")[-1]
         self.version = version
-        resource = RESOURCE_MAP[version]
-        self.patch_size = patch_size or resource.patch_size
-        self.max_resolution = max_resolution or resource.max_resolution
+        resource = RESOURCE_MAP.get(version)
+        self.patch_size = patch_size or (resource.patch_size if resource is not None else None)
+        self.max_resolution = max_resolution or (resource.max_resolution if resource is not None else None)
         self.preferred_resolution = (
-            preferred_resolution or resource.preferred_resolution
+            preferred_resolution or (resource.preferred_resolution if resource is not None else None)
         )
         self.adaptor_names = adaptor_names
         self.adaptor_configs = adaptor_configs
         self.vitdet_window_size = vitdet_window_size
         self.feature_normalizer_config = feature_normalizer_config
         self.inter_feature_normalizer_config = inter_feature_normalizer_config
+        # 'resize' or 'crop' (see hubconf.radio_model). None: the version's resource entry, else the checkpoint
+        # args, else 'resize'. `from_pretrained(..., pos_embed_mode='crop')` sets it.
+        self.pos_embed_mode = pos_embed_mode
         super().__init__(**kwargs)
 
 
@@ -109,6 +119,8 @@ class RADIOModel(PreTrainedModel):
         self.config = config
 
         model = create_model_from_args(args)
+        mode, _ = resolve_pos_embed_mode(config.pos_embed_mode, RESOURCE_MAP.get(config.version), args)
+        set_pos_embed_mode(model, mode)
         input_conditioner: InputConditioner = get_default_conditioner()
 
         dtype = getattr(args, "dtype", torch.float32)
@@ -118,10 +130,7 @@ class RADIOModel(PreTrainedModel):
         model.to(dtype=dtype)
         input_conditioner.dtype = dtype
 
-        summary_idxs = torch.tensor(
-            [i for i, t in enumerate(args.teachers) if t.get("use_summary", True)],
-            dtype=torch.int64,
-        )
+        summary_idxs = summary_idxs_from_args(args)
 
         adaptor_configs = config.adaptor_configs
         adaptor_names = config.adaptor_names or []
@@ -158,6 +167,26 @@ class RADIOModel(PreTrainedModel):
             feature_normalizer=feature_normalizer,
             inter_feature_normalizer=inter_feature_normalizer,
         )
+
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        """`PreTrainedModel.from_pretrained`, then `reset_non_persistent_buffers`: the RoPE2D tables (of NaViT and of
+        the `attn_rope` heads) and NaViT's own buffers get their computed values whatever the loader allocated."""
+        out = super().from_pretrained(*args, **kwargs)
+        model = out[0] if isinstance(out, tuple) else out
+        model.reset_non_persistent_buffers()
+        return out
+
+    def reset_non_persistent_buffers(self) -> None:
+        """Call `reset_buffers` on every module that has one: RoPE2D (`inv_freq`, `rope_mask`), NaViT (`prefix_pos`
+        and its packed-path scratch tensors) and VarlenAttnPool (`positions`). Checkpoints do not hold these
+        non-persistent buffers, and transformers >= 5 builds the model on the meta device, which leaves them without
+        values. Other non-persistent buffers, such as ScaledLayerNorm's `ln_scale`, are not reset; C-RADIOv5-H and -B
+        use none of them."""
+        for module in self.modules():
+            reset = getattr(module, 'reset_buffers', None)
+            if callable(reset):
+                reset()
 
     @property
     def adaptors(self) -> nn.ModuleDict:
@@ -204,5 +233,7 @@ class RADIOModel(PreTrainedModel):
     def switch_to_deploy(self):
         return self.radio_model.switch_to_deploy()
 
-    def forward(self, x: torch.Tensor):
-        return self.radio_model.forward(x)
+    def forward(self, x: Union[torch.Tensor, List[torch.Tensor]], feature_fmt: str = 'NLC',
+                num_tokens: Optional[int] = None):
+        """See `RADIOModel.forward` in `radio_model.py`: a (B, 3, H, W) tensor or a list of (3, H_i, W_i) tensors."""
+        return self.radio_model.forward(x, feature_fmt=feature_fmt, num_tokens=num_tokens)

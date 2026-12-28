@@ -38,6 +38,16 @@ class InputConditioner(nn.Module):
         y = x * self.norm_std + self.norm_mean
         return y.to(self.dtype)
 
+    def _apply(self, fn, *args, **kwargs):
+        # The conditioned image goes into the model's first layer. A module cast such as `.half()` or
+        # `.to(torch.bfloat16)` converts that layer's parameters and these buffers alike, so the output dtype follows
+        # the buffers' new dtype.
+        dtype = self.norm_mean.dtype
+        super()._apply(fn, *args, **kwargs)
+        if self.norm_mean.dtype != dtype:
+            self.dtype = self.norm_mean.dtype
+        return self
+
 
 def get_default_conditioner():
     from timm.data.constants import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD

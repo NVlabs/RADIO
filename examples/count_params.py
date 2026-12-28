@@ -23,9 +23,9 @@ MODELS = [
 
     ('DINOv2-g-reg', 'dinov2_vitg14', 224, 16, None),
 
-    ('SAM-B', 'sam,/lustre/fsw/portfolios/llmservice/projects/llmservice_nlp_fm/model_zoo/sam/sam_vit_b_01ec64.pth', 1024, 4, None),
-    ('SAM-L', 'sam,/lustre/fsw/portfolios/llmservice/projects/llmservice_nlp_fm/model_zoo/sam/sam_vit_l_0b3195.pth', 1024, 4, None),
-    ('SAM-H', 'sam,/lustre/fsw/portfolios/llmservice/projects/llmservice_nlp_fm/model_zoo/sam/sam_vit_h_4b8939.pth', 1024, 4, None),
+    ('SAM-B', 'sam,sam_vit_b_01ec64.pth', 1024, 4, None),
+    ('SAM-L', 'sam,sam_vit_l_0b3195.pth', 1024, 4, None),
+    ('SAM-H', 'sam,sam_vit_h_4b8939.pth', 1024, 4, None),
 
     ('RADIO-432', 'radio_v2.1', 432, 16, None),
     ('RADIO-1024', 'radio_v2.1', 1024, 4, None),

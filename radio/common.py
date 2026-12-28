@@ -7,7 +7,7 @@
 # license agreement from NVIDIA CORPORATION is strictly prohibited.
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Dict, Optional, Tuple
 
 from .radio_model import Resolution
 
@@ -21,6 +21,29 @@ class RadioResource:
     supports_vitdet: bool = True
     vitdet_num_windowed: Optional[int] = None
     vitdet_num_global: Optional[int] = None
+    pos_embed_mode: Optional[str] = None
+    # This model's RADSeg settings, per preset name: `modifier`, `modifier_kwargs`, `aggregator`, `aggregator_kwargs`
+    # (`radio.radseg.PRESET_SETTINGS`) that replace the shared preset's. `hubconf.radseg_model` applies a component's
+    # settings (the modifier, or the aggregator) unless its caller sets that component.
+    radseg_presets: Optional[Dict[str, Dict[str, Any]]] = None
+
+
+def resolve_pos_embed_mode(explicit: Optional[str], resource: Optional[RadioResource], args) -> Tuple[str, str]:
+    """Pick the ViTPatchGenerator position-embedding mode; returns (mode, source).
+
+    Order: explicit argument, resource entry, the checkpoint's `args.pos_embed_mode`, then 'crop' for a checkpoint
+    trained with a `navit` config (its training read the table as exact top-left cell windows), otherwise 'resize'.
+    """
+    if explicit is not None:
+        return explicit, 'argument'
+    if resource is not None and resource.pos_embed_mode is not None:
+        return resource.pos_embed_mode, 'resource'
+    mode = getattr(args, 'pos_embed_mode', None)
+    if mode is not None:
+        return mode, 'checkpoint args'
+    if getattr(args, 'navit', None):
+        return 'crop', 'checkpoint navit'
+    return 'resize', 'default'
 
 
 RESOURCE_MAP = {
@@ -161,6 +184,32 @@ RESOURCE_MAP = {
         preferred_resolution=Resolution(512, 512),
         supports_vitdet=True,
     ),
+    # C-RADIOv5
+    "c-radio_v5-h": RadioResource(
+        # NOTE: C-RADIO models are bound by different license terms than that present in the LICENSE file.
+        # Please refer to the readme, or to https://huggingface.co/nvidia/C-RADIOv5-H for more information.
+        "https://huggingface.co/nvidia/C-RADIOv5-H/resolve/main/c-radio_v5-h_half.safetensors?download=true",
+        patch_size=16,
+        max_resolution=2192,
+        preferred_resolution=Resolution(512, 512),
+        supports_vitdet=False,
+        # Its training read the position table as exact top-left cell windows (a `navit` config).
+        pos_embed_mode='crop',
+    ),
+    "c-radio_v5-b": RadioResource(
+        # NOTE: C-RADIO models are bound by different license terms than that present in the LICENSE file.
+        # Please refer to the readme, or to https://huggingface.co/nvidia/C-RADIOv5-B for more information.
+        "https://huggingface.co/nvidia/C-RADIOv5-B/resolve/main/c-radio_v5-b_half.safetensors?download=true",
+        patch_size=16,
+        # Its last training stage took up to 16,384 tokens per image: 2048 px on a square image's side.
+        max_resolution=2048,
+        preferred_resolution=Resolution(512, 512),
+        # A NaViT with RoPE-2D: no ViTDet windows and no position table (so no pos_embed_mode).
+        supports_vitdet=False,
+        # RADSeg works best on its raw last-block features: no SCRA and no SCGA, in 2D and 3D (raw is the best of the
+        # eight settings on the six-dataset 2D mean).
+        radseg_presets={'2d': dict(modifier=None, aggregator=None), '3d': dict(modifier=None)},
+    ),
 }
 
-DEFAULT_VERSION = "c-radio_v4-h"
+DEFAULT_VERSION = "c-radio_v5-h"
