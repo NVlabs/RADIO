@@ -295,28 +295,13 @@ class LayerScale(nn.Module):
         return x.mul_(self.grandma) if self.inplace else x * self.grandma
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
-        # Huggingface is absurd and it will rename strings that contain `gamma`, which means that the normal DINO implementation
-        # of LayerScale won't work with HFHub. So we rename the variable to 'grandma', and support loading checkpoints in either
-        # format
-        key_a = f'{prefix}gamma'
-        key_b = f'{prefix}grandma'
-        if key_a in state_dict:
-            gamma = state_dict[key_a]
-        elif key_b in state_dict:
-            gamma = state_dict[key_b]
-        else:
-            if strict:
-                raise KeyError(f"Couldn't find the key {key_a} nor {key_b} in the state dict!")
-            else:
-                missing_keys.append(key_a)
-                missing_keys.append(key_b)
-                unexpected_keys.extend(state_dict.keys())
-                gamma = None
-
-        if gamma is not None:
-            self.grandma.data.copy_(gamma)
-
-        # return super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+        # Accept DINO's original name as well as the HF-safe parameter name.
+        # Let PyTorch handle missing parameters, including those in other shards.
+        legacy_key = f'{prefix}gamma'
+        if legacy_key in state_dict:
+            state_dict = state_dict.copy()
+            state_dict[f'{prefix}grandma'] = state_dict.pop(legacy_key)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
 
 class Block(nn.Module):
